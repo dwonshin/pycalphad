@@ -18,6 +18,43 @@ These files are read by PyCalphad by importing and creating an instance of the `
    from pycalphad import Database
    db = Database("path/to/database.tdb")
 
+ChemSage calculation and export
+-------------------------------
+
+Use the same calculation entry point with TDB and DAT inputs. The examples
+below use the test databases shipped with PyCalphad.
+
+.. code-block:: python
+
+   from importlib.resources import files
+
+   from pycalphad import Database, equilibrium, variables as v
+
+   databases = files("pycalphad.tests.databases")
+
+   def solve(filename, components, conditions):
+       db = Database(databases.joinpath(filename))
+       return db, equilibrium(db, components, list(db.phases), conditions)
+
+   _, oxide = solve(
+       "alfeo.tdb",
+       ["AL", "FE", "O", "VA"],
+       {v.N: 1, v.P: 101325, v.T: 500, v.X("FE"): 0.2, v.X("O"): 0.6},
+   )
+   slag_db, slag = solve(
+       "Shishin_Fe-Sb-O-S_slag.dat",
+       ["FE", "O", "S", "SB"],
+       {v.N: 1, v.P: 101325, v.T: 1000, v.X("FE"): 0.2,
+        v.X("S"): 0.3, v.X("SB"): 0.2},
+   )
+   slag_db.to_file("slag-copy.dat", fmt="dat")
+
+DAT export uses the imported file's record layout. It supports edits to the
+Gibbs energy coefficients of MQM pairs (MQMG) and excess interactions (MQMX)
+within their existing temperature intervals and coefficient bases. Unsupported
+changes raise an error. For comparisons with Thermochimica, use the same phase
+selection and express both results per mole of atoms.
+
 
 .. _calphad-database-verification-boundaries:
 

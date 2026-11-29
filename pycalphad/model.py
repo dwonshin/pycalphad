@@ -995,6 +995,10 @@ class Model(object):
                                         )
                 ideal_mixing_term += (mixing_term*ratio)
         ideal_mixing_term *= (v.R * v.T)
+        if phase.model_hints.get("chemsage_ideal_gas", False):
+            # ChemSage ideal gas energies are adjusted from the tabulated reference
+            # with the same 1 atm pressure basis and linear offset as Thermochimica.
+            ideal_mixing_term += v.T * (v.R * log(v.P / 101325) + 0.10945)
         return ideal_mixing_term
 
     def excess_mixing_energy(self, dbe):

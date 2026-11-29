@@ -11,16 +11,84 @@ Outputs: Pytest pass/fail results; no side effects.
 """
 
 import math
+from importlib.resources import files
+import re
 
 import pytest
 
-from pycalphad import variables as v
-from pycalphad.io.cs_dat import TokenParser, TokenParserError, parse_header
+from pycalphad import Database, Model, variables as v
+from pycalphad.io.cs_dat import TokenParser, TokenParserError, _species, parse_header
 from pycalphad.tests.fixtures import load_database, select_database
 
 
 EXPECTED_DIXON_RECIPROCAL_ENERGY = -4500.0
 EXPECTED_SWITCHED_COORDINATIONS = (3.0, 6.0, 3.0, 3.0)
+
+
+@pytest.mark.parametrize("separator", [" ", ""])
+def test_chemsage_preserves_stoichiometric_dummy_markers(separator):
+    source = files("pycalphad.tests.databases").joinpath("Shishin_Fe-Sb-O-S_slag.dat").read_text()
+    source = re.sub(r"[ \t]+#$", separator + "#", source, flags=re.MULTILINE)
+    dbf = Database.from_string(source, fmt="dat")
+
+    assert dbf.phases["S"].model_hints["chemsage_dummy"] is True
+    assert "chemsage_dummy" not in dbf.phases["SLAG-LIQ"].model_hints
+
+
+def test_chemsage_mqm_species_separates_bracketed_charge_from_elements():
+    iron = _species(("FE[3+]", 3))
+    assert iron.constituents == {"FE": 1}
+    assert iron.charge == 3
+
+
+@pytest.mark.parametrize("parameter_type", ["MQMG", "MQMX"])
+def test_chemsage_export_round_trips_and_retains_an_energy_edit(tmp_path, parameter_type):
+    original = files("pycalphad.tests.databases").joinpath("Shishin_Fe-Sb-O-S_slag.dat").read_text()
+    dbf = Database.from_string(original, fmt="dat")
+    assert dbf.to_string(fmt="dat") == original
+
+    parameter = next(p for p in dbf._parameters.all() if p["parameter_type"] == parameter_type)
+    dbf._parameters.update(
+        {"parameter": parameter["parameter"] + 2000 + v.T / 10}, doc_ids=[parameter.doc_id],
+    )
+    exported_filename = tmp_path / "edited.dat"
+    dbf.to_file(exported_filename, fmt="dat")
+    reread = Database(exported_filename)
+
+    evaluated = reread._parameters.get(doc_id=parameter.doc_id)["parameter"]
+    for temperature in (800, 1100):
+        expected = parameter["parameter"].subs({v.T: temperature}) + 2000 + temperature / 10
+        assert float(evaluated.subs({v.T: temperature})) == pytest.approx(float(expected))
+    assert reread.phases == dbf.phases
+    assert reread.species == dbf.species
+
+
+def test_chemsage_export_rejects_an_unrepresentable_energy_edit(tmp_path):
+    original = files("pycalphad.tests.databases").joinpath("Shishin_Fe-Sb-O-S_slag.dat").read_text()
+    dbf = Database.from_string(original, fmt="dat")
+    parameter = next(p for p in dbf._parameters.all() if p["parameter_type"] == "MQMX")
+    dbf._parameters.update(
+        {"parameter": parameter["parameter"] + v.N}, doc_ids=[parameter.doc_id],
+    )
+    target = tmp_path / "existing.dat"
+    target.write_text(original)
+    with pytest.raises(ValueError, match="DAT export at line .* cannot represent term"):
+        dbf.to_file(target, fmt="dat", if_exists="overwrite")
+    assert target.read_text() == original
+
+
+@select_database("Kaye_Pd-Ru-Tc-Mo.dat")
+def test_chemsage_ideal_gas_uses_pressure_reference(load_database):
+    dbf = load_database()
+    gas, = [phase.name for phase in dbf.phases.values()
+            if phase.model_hints.get("chemsage_ideal_gas")]
+    model = Model(dbf, sorted(dbf.elements), gas)
+    gas_species = model.site_fractions[0]
+    state = {y: float(y == gas_species) for y in model.site_fractions}
+    state[v.T] = 2500
+    low = float(model.GM.subs({**state, v.P: 101325}))
+    high = float(model.GM.subs({**state, v.P: 202650}))
+    assert high - low == pytest.approx(float(v.R) * 2500 * math.log(2) / gas_species.species.number_of_atoms)
 
 
 def _find_parameter(dbf, phase_name, parameter_type, constituent_array):

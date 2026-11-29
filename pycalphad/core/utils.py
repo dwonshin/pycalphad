@@ -288,6 +288,7 @@ def filter_phases(dbf, comps, candidate_phases=None):
     * Are disordered phases in an order-disorder model
     * Are pure vacancies on all sublattices
     * Cannot charge balance with the active species
+    * Are ChemSage dummy species
 
     Parameters
     ----------
@@ -343,6 +344,7 @@ def filter_phases(dbf, comps, candidate_phases=None):
     species = unpack_species(dbf, comps)
     disordered_phases = [dbf.phases[phase].model_hints.get('disordered_phase') for phase in candidate_phases]
     phases = [phase for phase in candidate_phases if
+                not dbf.phases[phase].model_hints.get('chemsage_dummy', False) and
                 all_sublattices_active(species, dbf.phases[phase]) and
                 has_any_nonvacant_constituents(species, dbf.phases[phase]) and
                 can_charge_balance(species, dbf.phases[phase]) and

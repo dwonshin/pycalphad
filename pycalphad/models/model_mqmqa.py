@@ -16,7 +16,7 @@ no persistent side effects.
 import itertools
 from typing import List, Union
 from collections import OrderedDict
-from functools import partial
+from functools import cached_property, partial
 from symengine import log, S, Symbol
 from tinydb import where
 from pycalphad.model import _MAX_PARAM_NESTING
@@ -540,6 +540,49 @@ class ModelMQMQA(Model):
         constraints.append(site_frac_sum - 1)  # = 0
         return constraints
 
+    @cached_property
+    def _dat_element_moles(self):
+        """Element amounts calculated from the ChemSage pair records."""
+        query = (
+            (where("phase_name") == self.phase_name) &
+            (where("parameter_type") == "MQMG") &
+            (where("constituent_array").test(self._pair_test))
+        )
+        pair_compositions = {}
+        for record in self._dbe.search(query):
+            if "elemental_stoichiometry" not in record:
+                return None
+            cation, anion = (sublattice[0] for sublattice in record["constituent_array"])
+            coefficient = record["stoichiometry"][0]
+            if coefficient == 0:
+                return None
+            pair_compositions[cation, anion] = {
+                element: amount / coefficient
+                for element, amount in record["elemental_stoichiometry"].items()
+            }
+        if not all(pair in pair_compositions for pair in self._pairs):
+            return None
+
+        amounts = dict.fromkeys(sorted(self._dbe.elements), S.Zero)
+        for quad in self._quadruplets:
+            a, b, x, y = quad
+            za, zb, zx, zy = (self.Z(self._dbe, species, *quad) for species in quad)
+            weight_x, weight_y = x.charge / zx, y.charge / zy
+            denominator = weight_x + weight_y
+            if denominator == 0:
+                return None
+            # Thermochimica's ChemSage reader weights the pair stoichiometries
+            # by the anion charge divided by its coordination number.
+            ax, bx = pair_compositions[a, x], pair_compositions[b, x]
+            ay, by = pair_compositions[a, y], pair_compositions[b, y]
+            fraction = self._X_ijkl(*quad)
+            for element in amounts:
+                count_x = (ax.get(element, 0) / za + bx.get(element, 0) / zb) * weight_x
+                count_y = (ay.get(element, 0) / za + by.get(element, 0) / zb) * weight_y
+                if count_x or count_y:
+                    amounts[element] += fraction * ((count_x + count_y) / denominator)
+        return amounts
+
     @property
     def normalization(self):
         """
@@ -547,15 +590,19 @@ class ModelMQMQA(Model):
 
         Divide by this normalization factor to convert from J/mole-formula to J/mole-atoms
         """
+        if self._dat_element_moles is not None:
+            return sum(self._dat_element_moles.values())
         return sum(self._n_i(self._dbe, i) for i in self.cations + self.anions if "VA" not in i.constituents)
 
     def moles(self, species, per_formula_unit=False):
         "Number of moles of species or elements."
         species = v.Species(species)
-        result = S.Zero
-        for i in self.cations + self.anions:
-            if list(species.constituents.keys())[0] in i.constituents:
-                result += self._n_i(self._dbe, i)
+        element = next(iter(species.constituents))
+        if self._dat_element_moles is not None:
+            result = self._dat_element_moles.get(element, S.Zero)
+        else:
+            result = sum((self._n_i(self._dbe, i) for i in self.cations + self.anions
+                          if element in i.constituents), S.Zero)
         if per_formula_unit:
             return result
         else:

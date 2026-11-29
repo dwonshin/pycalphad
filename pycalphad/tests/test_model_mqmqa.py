@@ -11,7 +11,7 @@ Outputs: Pytest pass/fail results; no side effects.
 
 import numpy as np
 
-from pycalphad import variables as v
+from pycalphad import Database, variables as v
 from pycalphad.models.model_mqmqa import ModelMQMQA
 from pycalphad.tests.fixtures import load_database, select_database
 
@@ -36,6 +36,51 @@ def _model_states(load_database):
 
 def _value(expression, substitutions):
     return float(expression.subs(substitutions).n(real=True))
+
+
+@select_database("KF-NIF2_switched.dat")
+def test_subg_element_balance_uses_pair_records_at_k_rich_composition(load_database):
+    dbf = load_database()
+    model = ModelMQMQA(dbf, ["F", "K", "NI"], "LIQUID2")
+    k, ni = model.cations
+    fluorine, = model.anions
+    state = {
+        v.T: 1600,
+        model._X_ijkl(k, k, fluorine, fluorine): 0.0008818067493749218,
+        model._X_ijkl(k, ni, fluorine, fluorine): 0.07821999226413906,
+        model._X_ijkl(ni, ni, fluorine, fluorine): 0.920898200986486,
+    }
+    np.testing.assert_allclose(
+        [_value(model.moles(e), state) for e in ("F", "K", "NI")],
+        [0.5183333333333334, 0.445, 0.036666666666666695],
+        rtol=0, atol=1e-12,
+    )
+    np.testing.assert_allclose(_value(model.GM, state), -374074.2091883509, rtol=0, atol=0.02)
+
+
+def test_subq_element_balance_counts_both_atoms_of_a_compound_constituent():
+    dbf = Database()
+    aluminium = v.Species("AL2+6.0", constituents={"AL": 2}, charge=6)
+    chlorine = v.Species("CL-1.0", constituents={"CL": 1}, charge=-1)
+    dbf.elements.update(("AL", "CL"))
+    dbf.species.update((aluminium, chlorine))
+    groups = {"cations": {aluminium: 1}, "anions": {chlorine: 1}}
+    dbf.add_phase("LIQUID", {"mqmqa": {"type": "SUBQ", "chemical_groups": groups}}, [1])
+    dbf.add_phase_constituents("LIQUID", [[aluminium.name], [chlorine.name]])
+    dbf.add_parameter(
+        "MQMG", "LIQUID", [[aluminium.name], [chlorine.name]], None, -8000,
+        zeta=1, stoichiometry=[1, 6, 0, 0, 0], elemental_stoichiometry={"AL": 2, "CL": 6},
+    )
+    dbf.add_parameter(
+        "MQMZ", "LIQUID", [[aluminium.name] * 2, [chlorine.name] * 2], None, None,
+        coordinations=[6, 6, 1, 1],
+    )
+    model = ModelMQMQA(dbf, ["AL", "CL"], "LIQUID")
+    state = {v.T: 1100, model.site_fractions[0]: 1}
+    np.testing.assert_allclose(
+        [_value(model.moles(e), state) for e in ("AL", "CL")], [0.25, 0.75],
+    )
+    np.testing.assert_allclose(_value(model.GM, state), -1000)
 
 
 @select_database("Shishin_Fe-Sb-O-S_slag.dat")

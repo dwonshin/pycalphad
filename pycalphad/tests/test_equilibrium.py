@@ -1144,6 +1144,21 @@ def test_MQMQA_reciprocal_interaction_parameter_Dixon(load_database):
     print('Phase', eq.Phase.values.squeeze())
     assert_allclose(eq.GM.values.squeeze(), -229356.0, atol=5)  # FactSage result
 
+
+@pytest.mark.solver
+@select_database("Shishin_Fe-Sb-O-S_slag.dat")
+def test_MQMQA_equilibrium_excludes_chemsage_dummy_phases(load_database):
+    dbf = load_database()
+    conditions = {
+        v.N: 1, v.P: 101325, v.T: 1000, v.X("FE"): 0.2, v.X("S"): 0.3, v.X("SB"): 0.2,
+    }
+    result = equilibrium(dbf, ["FE", "O", "S", "SB"], list(dbf.phases), conditions)
+    present = result.Phase.values != ""
+    assert result.Phase.values[present].tolist() == ["SLAG-LIQ"]
+    assert_allclose(result.NP.values[present], [1.0], rtol=0, atol=1e-8)
+    assert_allclose(result.GM.item(), -131831.083715, rtol=0, atol=0.05)
+
+
 @pytest.mark.solver
 @select_database("TiO-17Yan.tdb")
 def test_charged_stoichiometric_phases_converge(load_database):
