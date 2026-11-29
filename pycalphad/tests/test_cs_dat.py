@@ -17,7 +17,7 @@ import re
 import pytest
 
 from pycalphad import Database, Model, variables as v
-from pycalphad.io.cs_dat import TokenParser, TokenParserError, _species, parse_header
+from pycalphad.io.cs_dat import Endmember, Phase_CEF, TokenParser, TokenParserError, _species, parse_header
 from pycalphad.tests.fixtures import load_database, select_database
 
 
@@ -39,6 +39,21 @@ def test_chemsage_mqm_species_separates_bracketed_charge_from_elements():
     iron = _species(("FE[3+]", 3))
     assert iron.constituents == {"FE": 1}
     assert iron.charge == 3
+
+
+@pytest.mark.parametrize("electrons", [False, True])
+def test_chemsage_cef_label_charge_requires_an_electron_column(electrons):
+    dbf = Database()
+    elements = ["TI", "O"] + (["E(1)"] if electrons else [])
+    endmember = Endmember("TIO2", 1, [1, 2] + ([-1] if electrons else []), [])
+    phase = Phase_CEF("RUTILE", "SUBL", [endmember], [1, 2], [["TI[4+]"], ["O[2-]"]],
+                      [(1, 1)], [], None, None)
+    phase.insert(dbf, elements, [1], [1])
+
+    titanium, oxygen = (next(iter(sublattice)) for sublattice in dbf.phases["RUTILE"].constituents)
+    assert titanium.name == "TI[4+]"
+    assert titanium.constituents == {"TI": 1}
+    assert (titanium.charge, oxygen.charge) == ((4, -2) if electrons else (0, 0))
 
 
 @pytest.mark.parametrize("parameter_type", ["MQMG", "MQMX"])

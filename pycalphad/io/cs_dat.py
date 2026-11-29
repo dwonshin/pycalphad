@@ -535,10 +535,15 @@ class Phase_CEF(PhaseBase):
                     const_subl.extend(subl)
             self.constituent_array = constituents  # Be careful to preserve ordering here, since the mapping from species indices to species depends on the order of this
         else:
-            # add the species to the database
+            # ChemSage uses electron columns for CEF charge constraints.
+            # Bracketed valences in constituent names can also be labels.
+            has_electrons = any(el.startswith("E(") or el == "E-" for el in pure_elements)
             for subl in self.constituent_array:
                 for const in subl:
-                    dbf.species.add(_parse_species_postfix_charge(const))
+                    species = _parse_species_postfix_charge(const)
+                    if species.charge and not has_electrons:
+                        species = v.Species(species.name, constituents=species.constituents)
+                    dbf.species.add(species)
         dbf.add_phase_constituents(self.phase_name, self.constituent_array)
 
         # Now that all the species are in the database, we are free to add the parameters
