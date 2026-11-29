@@ -541,6 +541,23 @@ class ModelMQMQA(Model):
         return constraints
 
     @cached_property
+    def _quadruplet_pair_weights(self):
+        """Pair contributions to a mole of each quadruplet."""
+        result = {}
+        for quad in self._quadruplets:
+            a, b, x, y = quad
+            za, zb, zx, zy = (self.Z(self._dbe, species, *quad) for species in quad)
+            wx, wy = abs(x.charge) / zx, abs(y.charge) / zy
+            total = wx + wy
+            # The unweighted convention is the limit for equal anion weights.
+            fx, fy = (wx / total, wy / total) if total else (0.5, 0.5)
+            result[quad] = (
+                ((a, x), fx / za), ((b, x), fx / zb),
+                ((a, y), fy / za), ((b, y), fy / zb),
+            )
+        return result
+
+    @cached_property
     def _dat_element_moles(self):
         """Element amounts calculated from the ChemSage pair records."""
         query = (
@@ -564,23 +581,16 @@ class ModelMQMQA(Model):
             return None
 
         amounts = dict.fromkeys(sorted(self._dbe.elements), S.Zero)
-        for quad in self._quadruplets:
-            a, b, x, y = quad
-            za, zb, zx, zy = (self.Z(self._dbe, species, *quad) for species in quad)
-            weight_x, weight_y = x.charge / zx, y.charge / zy
-            denominator = weight_x + weight_y
-            if denominator == 0:
+        for quad, pair_weights in self._quadruplet_pair_weights.items():
+            if not (quad[2].charge or quad[3].charge):
                 return None
             # Thermochimica's ChemSage reader weights the pair stoichiometries
             # by the anion charge divided by its coordination number.
-            ax, bx = pair_compositions[a, x], pair_compositions[b, x]
-            ay, by = pair_compositions[a, y], pair_compositions[b, y]
             fraction = self._X_ijkl(*quad)
-            for element in amounts:
-                count_x = (ax.get(element, 0) / za + bx.get(element, 0) / zb) * weight_x
-                count_y = (ay.get(element, 0) / za + by.get(element, 0) / zb) * weight_y
-                if count_x or count_y:
-                    amounts[element] += fraction * ((count_x + count_y) / denominator)
+            for pair, weight in pair_weights:
+                for element, amount in pair_compositions[pair].items():
+                    if element in amounts:
+                        amounts[element] += fraction * weight * amount
         return amounts
 
     @property
@@ -628,26 +638,24 @@ class ModelMQMQA(Model):
     mixing_heat_capacity = CPM_MIX = property(lambda self: -v.T * self.GM_MIX.diff(v.T, v.T))
 
     def reference_energy(self, dbe):
-        """
-        Returns energies contributed by pairs.
-        """
+        """Weight pair energies by the charge and coordination of the anions."""
         pair_query = (
             (where("phase_name") == self.phase_name) & \
             (where("parameter_type") == "MQMG") & \
             (where("constituent_array").test(self._pair_test))
         )
-        params = dbe._parameters.search(pair_query)
-        terms = S.Zero
-        for param in params:
-            a = i = param["constituent_array"][0][0]
-            x = k = param["constituent_array"][1][0]
-            X_ax = S.Zero
-            for b in self.cations:
-                for y in self.anions:
-                    X_ax += self._X_ijkl(a,b,x,y) * ((a == i) + (b == i)) * ((x == k) + (y == k)) / (2 * self.Z(dbe, a, a,b,x,y))
-            G_ax = param["parameter"]
-            terms += X_ax * G_ax / param["stoichiometry"][0]
-        return terms
+        pair_energies = {}
+        for record in dbe.search(pair_query):
+            pair = tuple(sublattice[0] for sublattice in record["constituent_array"])
+            energy = record["parameter"] / record["stoichiometry"][0]
+            pair_energies[pair] = pair_energies.get(pair, S.Zero) + energy
+        # The same pair weights apply to the reference energy and elemental
+        # amounts (Pelton Eq. 17.38 and Thermochimica CompThermoData).
+        return sum(
+            self._X_ijkl(*quad) * sum(pair_energies.get(pair, S.Zero) * weight
+                                     for pair, weight in pair_weights)
+            for quad, pair_weights in self._quadruplet_pair_weights.items()
+        )
 
     def ideal_mixing_energy(self, dbe):
         # notational niceties

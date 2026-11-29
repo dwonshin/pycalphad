@@ -9,7 +9,10 @@ Inputs: Packaged MQMQA DAT fixtures and explicit quadruplet populations.
 Outputs: Pytest pass/fail results; no side effects.
 """
 
+from copy import deepcopy
+
 import numpy as np
+import pytest
 
 from pycalphad import Database, variables as v
 from pycalphad.models.model_mqmqa import ModelMQMQA
@@ -169,3 +172,38 @@ def test_mqmqa_thermodynamic_properties_are_finite_at_interior_state(load_databa
         properties["GM"] + interior[v.T] * properties["SM"],
         atol=1e-10,
     )
+
+
+@select_database("Shishin_Fe-Sb-O-S_slag.dat")
+def test_coordination_edit_matches_thermochimica_on_atom_basis(load_database):
+    dbf = deepcopy(load_database())
+    cations, anions = dbf.phases["SLAG-LIQ"].constituents
+    _, ferric, antimony = sorted(cations)
+    oxygen, sulfur = sorted(anions)
+    parameter, = [
+        record for record in dbf._parameters
+        if record["phase_name"] == "SLAG-LIQ" and record["parameter_type"] == "MQMZ"
+        and record["constituent_array"] == ((antimony, antimony), (oxygen, oxygen))
+    ]
+    dbf._parameters.update({"coordinations": [z * 1.01 for z in parameter["coordinations"]]},
+                           doc_ids=[parameter.doc_id])
+    exported = Database.from_string(dbf.to_string(fmt="dat"), fmt="dat")
+    model = ModelMQMQA(exported, ["FE", "SB", "O", "S"], "SLAG-LIQ")
+    # Thermochimica 1c076b2, slag only at 1000 K and 1 atm, with x(Fe) = x(Sb) = 0.2.
+    populations = [
+        ((ferric, ferric, oxygen, oxygen), 0.005532854576149324),
+        ((antimony, antimony, oxygen, oxygen), 0.266243429538492),
+        ((ferric, antimony, oxygen, oxygen), 0.07676161333085284),
+        ((ferric, ferric, sulfur, sulfur), 0.2629432807336226),
+        ((antimony, antimony, sulfur, sulfur), 0.005532854575298583),
+        ((ferric, antimony, sulfur, sulfur), 0.07628439094807699),
+        ((ferric, ferric, oxygen, sulfur), 0.0762843924172562),
+        ((antimony, antimony, oxygen, sulfur), 0.0767616148248288),
+        ((ferric, antimony, oxygen, sulfur), 0.15365556905540464),
+    ]
+    state = dict.fromkeys(model.site_fractions, 1e-30)
+    state.update({model._X_ijkl(*quad): amount for quad, amount in populations})
+    state[v.T] = 1000.0
+    assert _value(model.GM, state) == pytest.approx(-131817.56120172393, abs=0.025)
+    for element, expected in {"FE": 0.2, "SB": 0.2, "O": 0.3, "S": 0.3}.items():
+        assert _value(model.moles(element), state) == pytest.approx(expected, abs=1e-9)
