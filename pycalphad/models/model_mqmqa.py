@@ -17,7 +17,7 @@ import itertools
 from typing import List, Union
 from collections import OrderedDict
 from functools import cached_property, partial
-from symengine import log, S, Symbol
+from symengine import log, Piecewise, S, Symbol
 from tinydb import where
 from pycalphad.model import _MAX_PARAM_NESTING
 import pycalphad.variables as v
@@ -338,23 +338,23 @@ class ModelMQMQA(Model):
         return F_i
 
 
-    def _chemical_group_filter(self, dbe, symmetric_species, asymmetric_species, sublattice):
-        """
-        Return a function ``f(m)`` that returns ``True`` if m is symmetric with
-        the symmetric_species and asymmetric with the asymmetric_species.
-        """
-        # sublattice should be "cations" or "anions"
-        chem_group_dict = dbe.phases[self.phase_name].model_hints["mqmqa"]["chemical_groups"][sublattice]
-        def _f(species):
-            if species == symmetric_species:
+    def _chemical_group_filter(self, dbe, symmetric_species, asymmetric_species, sublattice, fixed_species):
+        """Select third constituents assigned to the symmetric side of a binary."""
+        hints = dbe.phases[self.phase_name].model_hints["mqmqa"]
+        groups = hints["chemical_groups"][sublattice]
+        overrides = hints.get("interpolation_overrides", {})
+
+        def belongs_to_symmetric_group(species):
+            if species in (symmetric_species, asymmetric_species):
                 return False
-            elif species == asymmetric_species:
-                return False
-            elif chem_group_dict[species] == chem_group_dict[symmetric_species] and chem_group_dict[species] != chem_group_dict[asymmetric_species]:
-                return True  # This chemical group should be mixed
-            else:
-                return False
-        return _f
+            if overrides:
+                key = fixed_species, tuple(sorted((symmetric_species, asymmetric_species, species)))
+                if key in overrides:
+                    return overrides[key] == asymmetric_species
+            return (groups[species] == groups[symmetric_species]
+                    and groups[species] != groups[asymmetric_species])
+
+        return belongs_to_symmetric_group
 
     def _Chi_mix(self, dbe, i, j, k, l):
         """
@@ -372,8 +372,8 @@ class ModelMQMQA(Model):
             raise ValueError(f"Excess energies for pairs are not defined. Got quadruplet {(i, j, k, l)}")
         elif i != j and k == l:  # Mixing on first sublattice
             # Chi_{ij/kk} type
-            nu = list(filter(self._chemical_group_filter(dbe, i, j, "cations"), cations))
-            gamma = list(filter(self._chemical_group_filter(dbe, j, i, "cations"), cations))
+            nu = list(filter(self._chemical_group_filter(dbe, i, j, "cations", k), cations))
+            gamma = list(filter(self._chemical_group_filter(dbe, j, i, "cations", k), cations))
             for idx, a in enumerate([i] + nu):  # enumerate to avoid double counting
                 for b in ([i] + nu)[idx:]:
                     if soln_type == "SUBG":
@@ -399,8 +399,8 @@ class ModelMQMQA(Model):
             return mixing_term_numerator / mixing_term_denominator
         elif i == j and k != l: # Mixing on second sublattice
             # Chi_{ii/kl} type
-            nu = list(filter(self._chemical_group_filter(dbe, k, l, "anions"), anions))
-            gamma = list(filter(self._chemical_group_filter(dbe, l, k, "anions"), anions))
+            nu = list(filter(self._chemical_group_filter(dbe, k, l, "anions", i), anions))
+            gamma = list(filter(self._chemical_group_filter(dbe, l, k, "anions", i), anions))
             for idx, x in enumerate([k] + nu):  # enumerate to avoid double counting
                 for y in ([k] + nu)[idx:]:
                     if soln_type == "SUBG":
@@ -446,12 +446,12 @@ class ModelMQMQA(Model):
         if i == j and k == l:
             raise ValueError(f"Computing Xi_mix is not supported for pair quadruplets (there must be mixing among cations or anions). Got quadruplet {(i, j, k, l)}.")
         elif i != j and k == l:  # Mixing on first sublattice
-            nu = list(filter(self._chemical_group_filter(dbe, i, j, "cations"), self.cations))
+            nu = list(filter(self._chemical_group_filter(dbe, i, j, "cations", k), self.cations))
             for a in [i] + nu:
                 mixing_term += self._Y_ik(a, k)
             return mixing_term
         elif i == j and k != l:  # Mixing on second sublattice
-            nu = list(filter(self._chemical_group_filter(dbe, k, l, "anions"), self.anions))
+            nu = list(filter(self._chemical_group_filter(dbe, k, l, "anions", i), self.anions))
             for x in [k] + nu:
                 mixing_term += self._Y_ik(i, x)
             return mixing_term
@@ -657,7 +657,8 @@ class ModelMQMQA(Model):
         Y_i = self._Y_i
         F_i = self._F_i
         X_ijkl = self._X_ijkl
-        soln_type = dbe.phases[self.phase_name].model_hints["mqmqa"]["type"]
+        hints = dbe.phases[self.phase_name].model_hints["mqmqa"]
+        soln_type = hints["type"]
         if soln_type == "SUBG":
             pow_X_ik = 1.0
             pow_Y_i = 1.0
@@ -678,6 +679,10 @@ class ModelMQMQA(Model):
         elif soln_type == "SUBQ":
             for i, k in self._pairs:
                 Sid += self._n_ik_star(i, k) * log(self._X_ik_star(i, k) / (F_i(i) * F_i(k)))
+            # Thermochimica 138c58f weights this term. FactSage 8.3 CAS
+            # reference values use ordinary pair fractions. Uniform zeta cancels.
+            if hints.get("weighted_quadruplet_entropy", True) and len({self._zeta_ik(i, k) for i, k in self._pairs}) > 1:
+                X_ik = self._X_ik_star
         # Quadruplets
         for i, j, k, l in self._quadruplets:
             C_ijkl = (2 - (i == j)) * (2 - (k == l))
@@ -706,6 +711,19 @@ class ModelMQMQA(Model):
             p_alpha = exponents[0]
             q_alpha = exponents[1]
             r_alpha = param["additional_mixing_exponent"]
+            if mixing_code == "B":
+                if m != v.Species(None) or any(exponents[2:]):
+                    raise ValueError(f"Additional mixing constituents are unsupported for B parameter {param}")
+                first = self._X_ik_star(A, X)
+                second = self._X_ik_star(B, Y)
+                total = first + second
+                # Thermochimica applies B directly on the quadruplet molar basis.
+                energy += param["parameter"] * Piecewise(
+                    (first**(1 + p_alpha) * second**(1 + q_alpha)
+                     / total**(1 + p_alpha + q_alpha), total > 0),
+                    (S.Zero, S.true),
+                )
+                continue
             # Poschmann Eq. 23-26
             mixing_term = S.Zero
             if A != B and X == Y:
@@ -725,8 +743,8 @@ class ModelMQMQA(Model):
                     Xi_ijk = self._Xi_mix(dbe, A, B, X, X)
                     Xi_jik = self._Xi_mix(dbe, B, A, X, X)
                     Y_mk = self._Y_ik(m, X)
-                    nu = list(filter(self._chemical_group_filter(dbe, A, B, "cations"), cations))
-                    gamma = list(filter(self._chemical_group_filter(dbe, B, A, "cations"), cations))
+                    nu = list(filter(self._chemical_group_filter(dbe, A, B, "cations", X), cations))
+                    gamma = list(filter(self._chemical_group_filter(dbe, B, A, "cations", X), cations))
                     if m in gamma:
                         mixing_term *= Y_mk / Xi_jik * (1 - self._Y_ik(B, X) / Xi_jik)**(r_alpha - 1)
                     elif m in nu:
@@ -750,8 +768,8 @@ class ModelMQMQA(Model):
                     Xi_ikl = self._Xi_mix(dbe, A, A, X, Y)
                     Xi_ilk = self._Xi_mix(dbe, A, A, Y, X)
                     Y_im = self._Y_ik(A, m)
-                    nu = list(filter(self._chemical_group_filter(dbe, X, Y, "anions"), anions))
-                    gamma = list(filter(self._chemical_group_filter(dbe, Y, X, "anions"), anions))
+                    nu = list(filter(self._chemical_group_filter(dbe, X, Y, "anions", A), anions))
+                    gamma = list(filter(self._chemical_group_filter(dbe, Y, X, "anions", A), anions))
                     if m in gamma:
                         mixing_term *= Y_im / Xi_ilk * (1 - self._Y_ik(A, Y) / Xi_ilk)**(r_alpha - 1)
                     elif m in nu:

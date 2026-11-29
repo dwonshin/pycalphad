@@ -49,11 +49,31 @@ below use the test databases shipped with PyCalphad.
    )
    slag_db.to_file("slag-copy.dat", fmt="dat")
 
-DAT export uses the imported file's record layout. It supports edits to the
-Gibbs energy coefficients of MQM pairs (MQMG) and excess interactions (MQMX)
-within their existing temperature intervals and coefficient bases. Unsupported
-changes raise an error. For comparisons with Thermochimica, use the same phase
-selection and express both results per mole of atoms.
+For imported DAT files, export retains the original record layout. Supported
+edits include pair energies (MQMG), excess interaction energies (MQMX),
+coordination numbers (MQMZ), and zeta values. A SUBG phase retains one common
+zeta. Energy edits use the existing coefficient bases and temperature ranges.
+
+For a newly authored ``Database``, export emits legacy ChemSage records for
+SUBG, SUBQ, stoichiometric compounds, and supported CEF or QKTO phases. The
+database must provide positive atomic masses and complete endmember records.
+Use ``preserve_source=False`` to regenerate supported records from an imported
+database. For example, from a PyCalphad checkout run:
+
+.. code-block:: shell
+
+   python examples/2_Computing_Properties/orchid_mqm_dat.py /tmp/orchid-example
+
+The reader supports FactSage ``L F`` files with named or inline H–S–Cp
+records and a Gibbs-energy function assembled from named functions. The
+FactSage 8.3 CAS and Thermochimica 7.3 CAS comparisons use different pair
+fractions in the SUBQ quadruplet entropy term. The regenerated legacy format
+uses the Thermochimica convention. For the FactSage variant, use the imported
+layout to retain the function records. An energy edit that requires rewriting
+a shared H–S–Cp function raises an error.
+
+For comparisons with Thermochimica, use the same phase selection and express
+both results per mole of atoms.
 
 
 .. _calphad-database-verification-boundaries:

@@ -223,7 +223,7 @@ class Database(object): #pylint: disable=R0902
         else:
             # It's not file-like, so it's probably a filename
             need_to_close = True
-            fd = open(fname, mode='r')
+            fd = open(fname, mode='r', newline="" if fmt == "dat" else None)
         try:
             dbf = Database()
             format_registry[fmt.lower()].read(dbf, fd)
@@ -307,7 +307,7 @@ class Database(object): #pylint: disable=R0902
             if fmt == "dat":
                 # Verify edits can be encoded before opening an existing destination.
                 contents = self.to_string(fmt=fmt, **write_kwargs)
-                with open(fname, mode='w') as fd:
+                with open(fname, mode='w', newline="") as fd:
                     fd.write(contents)
                 return
             with open(fname, mode='w') as fd:

@@ -15,6 +15,7 @@ from importlib.resources import files
 import re
 
 import pytest
+from tinydb import where
 
 from pycalphad import Database, Model, variables as v
 from pycalphad.io.cs_dat import Endmember, Phase_CEF, TokenParser, TokenParserError, _species, parse_header
@@ -90,6 +91,134 @@ def test_chemsage_export_rejects_an_unrepresentable_energy_edit(tmp_path):
     with pytest.raises(ValueError, match="DAT export at line .* cannot represent term"):
         dbf.to_file(target, fmt="dat", if_exists="overwrite")
     assert target.read_text() == original
+
+
+def test_fact_sage_function_records_integrate_heat_capacity_across_intervals():
+    source = """System aluminium L F
+1 0 0 0
+ALFUNC
+2
+-10000 20
+500 10 0 0 0
+0
+2000 30 0 0 0
+0
+1 1 0 2
+Al
+26.98
+6 1 2 3 4 5 6
+6 1 2 3 4 5 6
+REFERENCED
+10 2 1
+1 0
+1 1 2 1 ALFUNC
+INLINE
+10 2 1
+0 0
+-10000 20
+500 10 0 0 0
+0.0 0
+2000 30 0 0 0
+0
+"""
+    database = Database.from_string(source, fmt="dat")
+    assert database.to_string(fmt="dat") == source
+    for temperature in [298.15, 450.0, 500.0, 800.0]:
+        first, second = min(temperature, 500), max(temperature, 500)
+        enthalpy = -10000 + 10 * (first - 298.15) + 30 * (second - 500)
+        entropy = 20 + 10 * math.log(first / 298.15) + 30 * math.log(second / 500)
+        for phase in ["REFERENCED", "INLINE"]:
+            record, = database.search(where("phase_name") == phase)
+            assert float(record["parameter"].subs({v.T: temperature})) == pytest.approx(
+                enthalpy - temperature * entropy
+            )
+    with pytest.raises(TokenParserError, match="Unknown H–S–Cp function MISSING.* at line"):
+        Database.from_string(source.replace("2 1 ALFUNC", "2 1 MISSING"), fmt="dat")
+
+
+def test_chemsage_export_retains_coordination_and_zeta_metadata():
+    db = Database(files("pycalphad.tests.databases").joinpath("Shishin_Fe-Sb-O-S_slag.dat"))
+    pair = next(record for record in db._parameters if record["parameter_type"] == "MQMG")
+    quad = next(record for record in db._parameters if record["parameter_type"] == "MQMZ")
+    db._parameters.update({"zeta": pair["zeta"] + 0.25}, doc_ids=[pair.doc_id])
+    db._parameters.update({"coordinations": [3, 4, 5, 6]}, doc_ids=[quad.doc_id])
+    reread = Database.from_string(db.to_string(fmt="dat"), fmt="dat")
+    assert reread._parameters.get(doc_id=pair.doc_id)["zeta"] == pair["zeta"] + 0.25
+    assert reread._parameters.get(doc_id=quad.doc_id)["coordinations"] == [3, 4, 5, 6]
+
+
+def test_chemsage_unedited_file_preserves_crlf(tmp_path):
+    source = files("pycalphad.tests.databases").joinpath("KF-NIF2_switched.dat").read_text()
+    source_path = tmp_path / "source.dat"
+    source_path.write_bytes(source.replace("\n", "\r\n").encode())
+    output = tmp_path / "copy.dat"
+    Database(source_path).to_file(output)
+    assert output.read_bytes() == source_path.read_bytes()
+
+
+def test_chemsage_export_rejects_conflicting_subg_zeta_edits():
+    db = Database(files("pycalphad.tests.databases").joinpath("KF-NIF2_switched.dat"))
+    pair = next(record for record in db._parameters if record["parameter_type"] == "MQMG")
+    db._parameters.update({"zeta": pair["zeta"] + 0.25}, doc_ids=[pair.doc_id])
+    with pytest.raises(ValueError, match="at line .* zeta is shared"):
+        db.to_string(fmt="dat")
+
+
+@pytest.mark.parametrize("record, include_third", [
+    ("1 2 3K 1 2K 1 3K 2 3 4", False),
+    ("1 2 3T1 1 2K 1 3T3 2 3 4", True),
+])
+def test_chemsage_ternary_interpolation_override_changes_binary_grouping(record, include_third):
+    source = files("pycalphad.tests.databases").joinpath("Shishin_Fe-Sb-O-S_slag.dat").read_text()
+    source, count = re.subn(r"^ +0\n(?= Sb2O3 +#)", f"   -1\n {record}\n", source, flags=re.MULTILINE)
+    assert count == 1
+    db = Database.from_string(source, fmt="dat")
+    assert db.to_string(fmt="dat") == source
+    model = Model(db, ["FE", "SB", "O", "S"], "SLAG-LIQ")
+    cations, anions = db.phases["SLAG-LIQ"].model_hints["mqmqa"]["chemsage_constituent_order"]
+    species = {item.name: item for item in model.cations + model.anions}
+    first, second, third = (species[name] for name in cations)
+    grouping = model._chemical_group_filter(db, first, second, "cations", species[anions[0]])
+    assert grouping(third) is include_third
+
+
+def test_chemsage_writes_new_mqm_and_cef_without_a_source_file():
+    database = Database()
+    lithium, fluorine, potassium = v.Species("LI"), v.Species("F"), v.Species("K")
+    li_ion = v.Species("LI+1.0", {"LI": 1}, charge=1)
+    k_ion = v.Species("K+1.0", {"K": 1}, charge=1)
+    anion = v.Species("F-1.0", {"F": 1}, charge=-1)
+    database.elements.update(("LI", "F", "K"))
+    database.species.update((lithium, fluorine, potassium, li_ion, k_ion, anion))
+    database.refstates.update({el: {"mass": mass} for el, mass in [("LI", 6.94), ("F", 19), ("K", 39.1)]})
+    groups = {"cations": {li_ion: 1, k_ion: 2}, "anions": {anion: 1}}
+    database.add_phase("MELT", {"mqmqa": {"type": "SUBQ", "chemical_groups": groups}}, [1])
+    database.add_phase_constituents("MELT", [[k_ion.name, li_ion.name], [anion.name]])
+    for cation, energy, zeta in [(li_ion, -10000, 1.5), (k_ion, -9000, 2.0)]:
+        database.add_parameter("MQMG", "MELT", [[cation.name], [anion.name]], None, energy + v.T,
+                               zeta=zeta, stoichiometry=[1, 1, 0, 0, 0],
+                               elemental_stoichiometry={next(iter(cation.constituents)): 1, "F": 1})
+        database.add_parameter("MQMZ", "MELT", [[cation.name] * 2, [anion.name] * 2],
+                               None, None, coordinations=[2, 2, 2, 2])
+    database.add_parameter("MQMX", "MELT", [[k_ion.name, li_ion.name], [anion.name] * 2], None,
+                           -500, mixing_code="Q", exponents=[0, 0, 0, 0],
+                           additional_mixing_constituent=v.Species(None), additional_mixing_exponent=0)
+    database.add_parameter("MQMX", "MELT", [[k_ion.name, li_ion.name], [anion.name] * 2], None,
+                           -100, mixing_code="B", exponents=[1, 0, 0, 0],
+                           additional_mixing_constituent=v.Species(None), additional_mixing_exponent=0)
+    database.add_phase("SOLID", {}, [1, 1])
+    database.add_phase_constituents("SOLID", [[potassium.name, lithium.name], [fluorine.name]])
+    for cation, energy in [(lithium, -11000), (potassium, -10000)]:
+        database.add_parameter("G", "SOLID", [[cation.name], [fluorine.name]], 0, energy)
+    database.add_parameter("L", "SOLID", [[potassium.name, lithium.name], [fluorine.name]], 0, 300)
+    reread = Database.from_string(database.to_string(fmt="dat"), fmt="dat")
+    for phase in ["MELT", "SOLID"]:
+        before = Model(database, ["F", "K", "LI"], phase)
+        after = Model(reread, ["F", "K", "LI"], phase)
+        assert before.site_fractions == after.site_fractions
+        values = {site: 0.35 for site in before.site_fractions}
+        state = {**values, v.T: 800}
+        assert float(before.GM.subs(state)) == pytest.approx(float(after.GM.subs(state)))
 
 
 @select_database("Kaye_Pd-Ru-Tc-Mo.dat")
